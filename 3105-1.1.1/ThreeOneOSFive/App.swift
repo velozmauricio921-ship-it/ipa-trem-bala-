@@ -13,6 +13,10 @@ struct ThreeOneOSFiveApp: App {
     @State private var showLicenseGate = true
     @AppStorage("keyauth.license.remember") private var rememberLicense = false
     
+    @Environment(\.scenePhase) private var scenePhase
+    private let lastValidationKey = "keyauth.license.lastValidation"
+    @State private var expiryWatcher = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
     init() {
         setupLogCapture()
         log("app: 3105 launching — iOS \(AppInfo.osVersion) (\(AppInfo.osBuild)) \(AppInfo.machineName)")
@@ -29,28 +33,9 @@ struct ThreeOneOSFiveApp: App {
         NotificationCenter.default.post(name: Notification.Name("PatchLibraryDidChange"), object: nil)
     }
 
-    private func invalidateSessionImmediately() async {
-        await MainActor.run {
-            rememberLicense = false
-            withAnimation(.easeInOut(duration: 0.25)) {
-                showLicenseGate = true
-            }
-            LicenseGateStore.clear()
-            NotificationCenter.default.post(name: LicenseGateStore.notificationName, object: nil)
-        }
-
-        await DevicePatchService.deactivateAllActivePatches()
-        NotificationCenter.default.post(name: Notification.Name("PatchLibraryDidChange"), object: nil)
-    }
-
     // Validate saved license and toggle the license gate appropriately.
     // Validate saved license and optionally toggle the license gate UI.
     private func validateSavedLicenseAndToggleGate(updateUI: Bool = true) async {
-        if !KeyAuthConfig.matchesPersistedRuntimeSignature() {
-            await invalidateSessionImmediately()
-            return
-        }
-
         let saved = LicenseGateStore.savedLicense()
         guard !saved.isEmpty else {
             await MainActor.run { showLicenseGate = true }
@@ -60,41 +45,26 @@ struct ThreeOneOSFiveApp: App {
         do {
             let response = try await KeyAuthLicenseService.validate(licenseKey: saved)
             await MainActor.run {
-                // Explicitly close the session when the server says the license is expired or its expiry date is already past.
-                let responseExpired = response.state == .expired
-                    || (response.status?.lowercased().contains("expired") == true)
-                    || (response.result?.lowercased().contains("expired") == true)
-                    || (response.message?.lowercased().contains("expired") == true)
-
-                let expiryDate: Date?
-                if let expiryValue = response.expiry, !expiryValue.isEmpty {
-                    let iso = ISO8601DateFormatter()
-                    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                    expiryDate = iso.date(from: expiryValue) ?? ISO8601DateFormatter().date(from: expiryValue)
-                } else {
-                    expiryDate = nil
-                }
-
-                let expiredByDate = expiryDate.map { $0.timeIntervalSinceNow <= 0 } ?? false
+                // If server provided explicit `success`, require it. Otherwise use response.isValid.
+                let serverHasExplicitSuccess = (response.success != nil)
+                let serverDeclaredSuccess = (response.success == true) || (response.status?.lowercased().contains("success") == true) || (response.result?.lowercased().contains("success") == true)
 
                 let hwidOK = (response.hwid == nil) || (response.hwid!.isEmpty) || (response.hwid == KeyAuthConfig.hardwareID())
-                let ok = response.isValid
-                    && LicenseGateStore.isValid()
-                    && hwidOK
-                    && !responseExpired
-                    && !expiredByDate
 
-                if !ok {
-                    Task {
-                        await self.invalidateSessionImmediately()
-                    }
-                    return
+                let ok: Bool
+                if serverHasExplicitSuccess {
+                    ok = (response.success == true) && hwidOK
+                } else {
+                    ok = (serverDeclaredSuccess || response.isValid) && hwidOK
                 }
+
+                // Persist successful validation timestamp
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastValidationKey)
 
                 // Only toggle the license gate UI if requested (preserve behavior for 'remember' option).
                 if updateUI {
                     withAnimation(.easeInOut(duration: 0.25)) {
-                        showLicenseGate = false
+                        showLicenseGate = !ok
                     }
                 } else {
                     // still ensure NotificationCenter observers get updated state
@@ -107,7 +77,9 @@ struct ThreeOneOSFiveApp: App {
                 // If the user has a recent successful validation (e.g. within 24h), assume transient network and keep UI.
                 if updateUI {
                     if rememberLicense {
-                        let recent = LicenseGateStore.isValid()
+                        let last = UserDefaults.standard.double(forKey: lastValidationKey)
+                        let now = Date().timeIntervalSince1970
+                        let recent = (now - last) <= (24 * 60 * 60)
                         if !recent {
                             // no recent validation — show gate
                             showLicenseGate = true
@@ -183,23 +155,15 @@ struct ThreeOneOSFiveApp: App {
                     // Observe license store changes to toggle license gate
                     NotificationCenter.default.addObserver(forName: LicenseGateStore.notificationName, object: nil, queue: .main) { _ in
                         let valid = LicenseGateStore.isValid()
-                        let forceLogout = LicenseGateStore.shouldForceLogout()
-
                         withAnimation(.easeInOut(duration: 0.25)) {
-                            showLicenseGate = !valid || forceLogout
+                            showLicenseGate = !valid
                         }
-
-                        // Revoke the session immediately when KeyAuth reports the license as expired, invalid, or removed.
-                        // This must happen even if the user chose "remember" so the app cannot remain unlocked after server-side revocation.
-                        if forceLogout {
-                            rememberLicense = false
+                        // Keep the remembered license intact while the user selected "remember"; only clear on explicit logout.
+                        if !valid && !rememberLicense && LicenseGateStore.shouldForceLogout() {
                             Task.detached(priority: .userInitiated) {
                                 await DevicePatchService.deactivateAllActivePatches()
                                 // notify UI lists that patches changed (receipts removed)
                                 NotificationCenter.default.post(name: Notification.Name("PatchLibraryDidChange"), object: nil)
-                                DispatchQueue.main.async {
-                                    LicenseGateStore.clear()
-                                }
                             }
                         }
                     }
@@ -208,16 +172,58 @@ struct ThreeOneOSFiveApp: App {
             .onDisappear {
                 NotificationCenter.default.removeObserver(self, name: LicenseGateStore.notificationName, object: nil)
             }
-            .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
-                guard !showOnboarding else { return }
-                let saved = LicenseGateStore.savedLicense()
-                guard !saved.isEmpty else { return }
-                Task {
-                    await validateSavedLicenseAndToggleGate(updateUI: rememberLicense || !showLicenseGate)
+            .onChange(of: scenePhase) { phase in
+                guard phase == .active, !showOnboarding else { return }
+                appState.detectSupport()
+                // On resume, refresh saved license state from KeyAuth if present.
+                if !LicenseGateStore.savedLicense().isEmpty {
+                    Task {
+                        await validateSavedLicenseAndToggleGate(updateUI: rememberLicense)
+                    }
+                } else if !rememberLicense {
+                    // if not remembered and no saved license, force login on resume
+                    showLicenseGate = true
                 }
             }
             .onOpenURL { url in
                 patchDraftCoordinator.presentImport(url)
+            }
+            .onReceive(expiryWatcher) { _ in
+                // If a saved expiry exists and is in the past, force logout and show license gate.
+                if let expiry = LicenseGateStore.savedExpiryDate() {
+                    if expiry.timeIntervalSinceNow <= 0 {
+                        // Clear persisted license and force login
+                        rememberLicense = false
+                        LicenseGateStore.clear()
+                        NotificationCenter.default.post(name: LicenseGateStore.notificationName, object: nil)
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showLicenseGate = true
+                        }
+                        Task.detached(priority: .userInitiated) {
+                            await DevicePatchService.deactivateAllActivePatches()
+                            NotificationCenter.default.post(name: Notification.Name("PatchLibraryDidChange"), object: nil)
+                        }
+                    }
+                }
+
+                // Periodic validation: while the app is running, poll KeyAuth for saved license state.
+                // Only force logout when the license was explicitly marked expired/revoked or the saved expiry is in the past.
+                if !LicenseGateStore.savedLicense().isEmpty {
+                    Task {
+                        await validateSavedLicenseAndToggleGate(updateUI: rememberLicense)
+
+                        if !rememberLicense && LicenseGateStore.shouldForceLogout() {
+                            rememberLicense = false
+                            LicenseGateStore.clear()
+                            NotificationCenter.default.post(name: LicenseGateStore.notificationName, object: nil)
+                            await DevicePatchService.deactivateAllActivePatches()
+                            NotificationCenter.default.post(name: Notification.Name("PatchLibraryDidChange"), object: nil)
+                            await MainActor.run {
+                                withAnimation(.easeInOut(duration: 0.25)) { showLicenseGate = true }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

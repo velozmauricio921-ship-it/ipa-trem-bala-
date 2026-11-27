@@ -93,6 +93,14 @@ struct LicenseGateView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 10)
                     }
+                    let lastResponse = LicenseGateStore.savedLastResponse()
+                    if !lastResponse.isEmpty {
+                        Text(lastResponse)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 10)
+                    }
                 }
                 .padding(.horizontal, 22)
 
@@ -109,16 +117,6 @@ struct LicenseGateView: View {
 
         do {
             let response = try await KeyAuthLicenseService.validate(licenseKey: licenseText)
-
-            guard response.isValid,
-                  LicenseGateStore.isValid(),
-                  LicenseGateStore.savedLicense() == licenseText.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                await MainActor.run {
-                    errorMessage = response.state.summary
-                    isLoading = false
-                }
-                return
-            }
 
             // If server provides explicit `success`, require it; otherwise rely on response.isValid
             if let explicitSuccess = response.success {
@@ -137,7 +135,7 @@ struct LicenseGateView: View {
                         onValidated()
                     }
                 } else {
-                    let msg = response.state.summary
+                    let msg = response.rawText.isEmpty ? response.state.summary : response.rawText
                     await MainActor.run {
                         errorMessage = msg
                         isLoading = false
@@ -158,7 +156,7 @@ struct LicenseGateView: View {
                     onValidated()
                 }
             } else {
-                let msg = response.state.summary
+                let msg = response.rawText.isEmpty ? response.state.summary : response.rawText
                 await MainActor.run {
                     errorMessage = msg
                     isLoading = false
